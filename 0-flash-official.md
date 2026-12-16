@@ -1,13 +1,3 @@
-Absolutely. I'd make this a **Stage 0: restore and establish a trusted stock baseline** before touching root, kernels, or Droidspaces.
-
-Because this is a second-hand phone, I agree with your reasoning. A factory reset is not enough: it only erases user data. It does not restore a modified boot image, vendor partitions, recovery, or other firmware components.
-
-The correct approach is to use Fairphone's official **full factory fastboot package**.
-
-Official Fairphone package
-
-As of December 16, 2026, Fairphone lists this as the current FP5 release:
-
 **Fairphone 5 — Android 15**
 
 # **FP5.VT34.C.120**
@@ -26,7 +16,6 @@ Official download: [FP5-VT34-factory.zip](https://android-builds.fairphone.com/F
 
 Source: [Fairphone manual Android installation instructions](https://us.support.fairphone.com/hc/en-us/articles/38170525880594-How-to-manually-install-Android-on-your-Fairphone?utm_source=chatgpt.com).
 
-I recommend this rather than an OTA update, recovery factory reset, or an unofficial ROM-to-stock migration procedure.
 
 ## **1. Prepare your Ubuntu workstation**
 
@@ -37,59 +26,13 @@ sudo apt update
 sudo apt install -y android-tools-adb android-tools-fastboot unzip curl
 ```
 
-Download the official package:
-
-```
-mkdir -p ~/work/fairphone5-stock
-cd ~/work/fairphone5-stock
-
-curl -fL \
-  -o FP5-VT34-factory.zip \
-  https://android-builds.fairphone.com/FP5/A15/FP5-VT34-factory.zip
-```
-
-Verify its integrity:
-
-```
-echo "5a2a3952548f401cce740e2106365108eac46d6fee1d0b34e8d23f3862750622  FP5-VT34-factory.zip" \
-  | sha256sum -c -
-```
-
-Expected:
-
-```
-FP5-VT34-factory.zip: OK
-```
-
-Do not proceed if the checksum fails.
-
-Extract it:
+Extract the package:
 
 ```
 mkdir factory
 unzip FP5-VT34-factory.zip -d factory
 cd factory
-
-find . -maxdepth 2 -type f | sort
 ```
-
-You should find the FP5 flashing script for Linux, typically named `flash_fp5.sh`.
-
-Before executing it, inspect the script:
-
-```
-less flash_fp5.sh
-```
-
-In particular, look for:
-
-- Which partitions it flashes.
-- Whether it wipes userdata.
-- Whether it modifies bootloader lock state.
-- Whether it performs integrity checks.
-- Whether it automatically reboots.
-
-This is worth doing because we're deliberately establishing a clean baseline, not merely updating an existing installation.
 
 ## **2. Prepare the Fairphone 5**
 
@@ -97,25 +40,23 @@ First, charge it to at least 80%.
 
 Remove the SIM and microSD card.
 
-If the currently installed OS boots:
+Before entering fastboot mode:
 
-1. Enable Developer options.
-2. Enable OEM unlocking.
-3. Enable USB debugging.
+1. Open the [Fairphone bootloader unlocking code tool](https://www.fairphone.com/bootloader-unlocking-code-for-fairphone).
+2. On the phone, dial `*#06#` to get IMEI 1 and the serial number.
+3. Enter those values into the tool to get the verification code.
+4. Open **Settings → About phone**.
+5. Find **Build number**.
+6. Tap **Build number** seven times to enable Developer options.
+7. Go to **Settings → System → Developer options**.
+8. Find **OEM unlocking**.
+9. Enable it and confirm the warning.
 
-Connect it to your workstation.
+Enter fastboot mode using the hardware buttons:
 
-```
-adb devices
-```
-
-Then reboot to bootloader:
-
-```
-adb reboot bootloader
-```
-
-Alternatively, power off and enter fastboot mode using the hardware buttons.
+1. Keep USB connected to the workstation
+2. Hold **Power** for 10 seconds, the phone will power off then auto power on
+3. So, immediately hold **Volume Down** after screen off
 
 Check:
 
@@ -126,27 +67,18 @@ fastboot getvar unlocked
 fastboot flashing get_unlock_ability
 ```
 
-The exact responses vary by bootloader version, but you want to establish:
-
-- The device is an FP5.
-- Whether the bootloader is already unlocked.
-- Whether unlocking is permitted.
-
 ### **Unlock the bootloader if necessary**
 
 If it is locked and unlocking is permitted:
 
 ```
 fastboot flashing unlock
+fastboot flashing unlock_critical
 ```
 
 Confirm the unlock request on the phone.
 
-This erases user data
-
-If unlocking is unavailable, don't try random OEM commands or bypass procedures. We should first identify the current bootloader state.
-
-Official instructions: [Fairphone Support](https://support.fairphone.com/?utm_source=chatgpt.com).
+This erases user data. Enter bootloader again if the phone reboots.
 
 ## **3. Flash official Fairphone OS**
 
@@ -156,29 +88,13 @@ Once the bootloader is unlocked and the phone is in fastboot mode:
 cd ~/work/fairphone5-stock/factory
 ```
 
-Make the Linux script executable:
-
-```
-chmod +x ./flash_fp5.sh
-```
-
-Run it:
+Run the script (name may vary):
 
 ```
 ./flash_fp5.sh
 ```
 
 Follow its prompts and don't disconnect the USB cable.
-
-The official factory script should handle the partition flashing sequence for the FP5. I recommend using it unmodified rather than manually issuing a long list of `fastboot flash` commands.
-
-**Important:** Don't copy instructions from Fairphone's source-build guide that disable `INTEGRITY_CHECK` or `AUTO_REBOOT`. Those modifications are for flashing custom-built Fairphone OS images, not the normal official factory restoration procedure.&#x20;
-
-[image](https://www.google.com/s2/favicons?domain=https://code.fairphone.com\&sz=32)
-
-Build Instructions — Fairphone Open Source+1
-
-
 
 ## **4. First boot and verification**
 
