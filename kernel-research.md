@@ -273,3 +273,142 @@ the must list (`SYSVIPC`, `POSIX_MQUEUE`, `IPC_NS`, `PID_NS`, `DEVTMPFS`,
 4. **LTO/CFI.** To mirror the factory config, generate the defconfig with the
    Android prebuilt clang (`r383902b1`) and `LLVM=1` so `LTO_CLANG/CFI_CLANG`
    survive, or use the full target build flow.
+
+## 10. The LKM approach (no kernel flash)
+
+Third-party projects add the missing namespaces by loading a `.ko` into the
+*stock* kernel at boot (root + `insmod`), leaving `boot.img` untouched. The
+official Droidspaces doc lists them as explicitly unsupported. Checkouts
+analyzed: `~/src/Droidspaces-LKM`, `~/src/lkm4ctr`, `~/src/_patchHarmony`
+(droid_lkm). None targets anything older than android12-5.10, so for FP5 this
+is a port, not a download.
+
+### The three projects at a glance
+
+| | Droidspaces-LKM | lkm4ctr | droid_lkm (_patchHarmony) |
+|---|---|---|---|
+| symbol resolution | KallRecon (kallsyms-table memory scan) | kretprobe abuse: `register_kretprobe(symbol_name)` → `kp.addr` | KallRecon + runtime BTF/anchor reader |
+| hooking | direct text entry patch under `stop_machine` + syscall-table slot swaps | kprobe `regs->pc` rewrite (or ftrace when available); **no text writes** | ops-table slot writes / inline patch / kprobe, whichever passes inspection |
+| namespace code | per-KMI copies of the real kernel sources, ~14k lines/port, ORIGIN-pinned | vendored android14-6.1 sources, version-gated | full ports in one tree, version-gated + runtime layout verification |
+| provides | PID+IPC ns, SysV, mqueue; PLZ110 build adds devtmpfs, userns, netfilter | PID/IPC/UTS ns, SysV, mqueue, userns emulation, vendored overlayfs | PID+IPC ns, SysV (incl. SHM_HUGETLB), mqueue (incl. SIGEV_THREAD), 32-bit compat |
+| guardrails | BTF abi-check, else exact `/sys/kernel/notes` fingerprint; selftest mode without `activate=1` | per-KMI DDK build; CI boots each KMI in QEMU | in-init symbol + struct-layout verification; features stay off if unverified |
+| MODVERSIONS/vermagic | module has zero ELF-level kernel imports (empty `__versions`); ksud adapts vermagic | native per-KMI DDK builds | native per-KMI DDK builds |
+
+The elegant core shared by all three: module-owned namespace objects plus
+name-based runtime binding, so no kernel structure is ever modified — the §8
+kABI padding patches become unnecessary.
+
+### 10.1 What the factory kernel offers this route
+
+From the embedded config (extracted to [factory/kernel.config](factory/kernel.config))
+and the msm-5.4 tree:
+
+- `MODULES=y`, `MODULE_UNLOAD=y`, and **`MODULE_SIG` is not set** — no signing;
+  any `.ko` loads; SELinux is the only gate.
+- `MODVERSIONS=y` (no force-load), but irrelevant to these designs: they bind
+  ~all kernel symbols by *name at runtime*, leaving no ELF imports for the CRC
+  check to disagree with. Vermagic is baked at module-build time with
+  `LOCALVERSION="-qgki-g3a56af4d923a"` — no ksud patching needed.
+- `KALLSYMS_ALL=y` (data symbols recoverable). `kallsyms_lookup_name` is
+  already unexported in msm-5.4 (Android removed it early, as in 5.10+), so
+  the kallsyms-scanning machinery these projects ship is required, not
+  optional — mechanism parity with their targets.
+- `KPROBES=y` + `KPROBES_QGKI=y`; `register_kprobe`, `register_kretprobe`,
+  `stop_machine` exported. `FUNCTION_TRACER` is off — lkm4ctr's ftrace backend
+  is dead here, its kprobe backend applies; direct text patching
+  (`aarch64_insn_patch_text_nosync`, `arch/arm64/kernel/insn.c:181`) works for
+  the other two.
+- `CFI_CLANG=y` — all three already handle classic clang CFI (`.cfi_jt`
+  acceptance, `__nocfi`, per-object CFI removal). 5.4 has no BTI, so port510's
+  CFI checks that require a `bti j` first word need a no-BTI variant
+  (droid_lkm's entry macro is already BTI-conditional).
+- `DEBUG_INFO_BTF` not set — no on-device BTF ABI check possible.
+
+### 10.2 Feasibility on msm-5.4 (question 1)
+
+Yes. Nothing in the mechanisms requires 5.10+ semantics, and several 5.4 facts
+are favorable (verified in our tree):
+
+- `copy_process(struct pid *, int, int, struct kernel_clone_args *)` is
+  identical to the 5.10 shape (`kernel/fork.c:1839`); the fork entry is
+  `_do_fork` (`fork.c:2407`) — `kernel_clone`'s pre-5.9 name. The "structural
+  fork boundary" is a rename on our tree.
+- `alloc_pid()` walks `ns->level/idr/pid_cachep` regardless of
+  `CONFIG_PID_NS`, so droid_lkm's trick (module supplies fake namespace
+  objects, stock kernel does pid allocation/reaping) holds on 5.4.
+- Hook targets exist under the same names (`ksys_unshare`,
+  `unshare_nsproxy_namespaces`, `free_nsproxy`, `proc_ns_dir_readdir/lookup`).
+
+Per-project port deltas:
+
+- **droid_lkm** — closest to version-agnostic: lift the hard `< 5.10` gate,
+  add ~6 compile-time shape branches (5.4 `proc_ns_operations.install` takes
+  `nsproxy*` not `nsset*`; `file_operations` not `proc_ops`; `mmap_sem` not
+  mmap_lock; `probe_kernel_read`; `register_sysctl` helper; `kvfree_call_rcu`
+  shim), re-derive the anchor field relations (5.4 `pid_namespace` keeps
+  `proc_work/pid_gid/hide_pid`). Its no-BTF anchor scanner (probes
+  `init_task`/`init_nsproxy` for known values) is exactly the guardrail our
+  device lacks.
+- **Droidspaces-LKM** — new `src/port54/` from port510, which is already
+  5.4-shaped (kref pidns, 3-arg `unshare_fd`, old NPROC accounting). Adjacent
+  ports differ by ~3% (410 lines, 5.10→5.15), so estimate 500–1500 lines of
+  drift plus: fork rename, no-BTI CFI variant, 5.4 `perf_event_alloc`
+  trampoline, `-qgki` release gate, and replacing the kernel-notes fingerprint
+  guard (cannot match an unpublished build — §3) with on-device layout probing.
+- **lkm4ctr** — engine ports cleanly, but the vendored code is an
+  android14-6.1 baseline (`ucounts`, `pid_allocated`, per-ns percpu msg
+  counters are post-5.4 fields), overlayfs tiers start at 5.10, the task-exit
+  hook chain has no < 5.10 fallback (LTO-inlining landmine), and it wants
+  native TIME_NS (5.6+; 5.4 cannot have it — minor, Droidspaces doesn't need
+  time ns).
+
+Shared FP5-specific risk: the module compiles against public-tree headers but
+runs on the unpublished factory build. CRC/vermagic drift is neutralized by
+the zero-import design; the real danger is silent struct-layout drift → wrong
+raw offsets → corruption. Without BTF, mitigation is runtime layout
+verification plus our own offline audit: the factory `Image` in hand has
+`KALLSYMS_ALL=y`, so its kallsyms and `__kcrctab` can be extracted and diffed
+against the public-tree build — a no-source-needed drift detector. On-device
+failure modes are friendly: insmod refuses cleanly, worst case a panic and
+reboot back to stock — never a boot loop.
+
+Prerequisite: boot-time root whose SELinux domain has `module_load` (the
+projects use KernelSU's `ksud insmod`; 5.4 has no prebuilt KernelSU — would
+need KernelSU-Next/APatch/Magisk, and the su-domain insmod must be verified
+under enforcing before investing in the port).
+
+### 10.3 Parity vs the kernel-patch approach (question 2)
+
+| Droidspaces need | Flash + kABI patches (§7–8) | LKM route |
+|---|---|---|
+| PID_NS / IPC_NS / SYSVIPC / POSIX_MQUEUE | native | full ports; caveats: no SHM_HUGETLB in Droidspaces-LKM (droid_lkm has it), 32-bit compat IPC conditional |
+| DEVTMPFS (HW access) | native | extra module port (reference: PLZ110 devtmpfs.ko, ~750 lines) |
+| `XT_MATCH_ADDRTYPE` | native | trivial plain out-of-tree xt module (`xt_register_match` exported; option is tristate) |
+| USER_NS (sandboxing) | native, kABI-safe | hardest piece: emulation only (lkm4ctr-style), not full equivalence |
+| MACVLAN / NAT66 / ipset / xt_recent | native | plain out-of-tree modules (tristate, symbols exported) |
+| TMPFS_POSIX_ACL / XATTR (NixOS) | native | **impossible** — shmem is built-in; enabling it changes inode layout |
+| CFS_BANDWIDTH / CGROUP_PIDS | impossible without full module source | impossible (controllers are not modular) — identical limitation |
+| kABI padding patches (§8) | required | not needed at all |
+| kernel OTA | reflash boot.img | rebuild module only; nothing was flashed |
+| failure mode | boot loop (fastboot rescue) | insmod error or panic → reboot; fully reversible |
+| vendor modules | must load into our kernel (CRC audit) | untouched, factory |
+| Droidspaces app support | supported path | explicitly unsupported by upstream |
+
+Operational differences: LKMs reload at every boot, cannot be hot-unloaded
+once activated (reboot to remove), and upstream Droidspaces warns an
+emulated namespace may not isolate like a real one.
+
+### 10.4 Verdict
+
+The technique transfers to msm-5.4, but it is a multi-week port (best bases:
+droid_lkm for the machinery, Droidspaces-LKM port510 for the
+Droidspaces-tested payload) with a permanently weaker safety story on this
+device (no BTF, unpublished factory source, emulated semantics). Given that
+flashing is acceptable here, the kernel-patch route stays primary: §8's
+patches already apply, the repack tool works, and it delivers full native
+semantics with app support. The LKM route earns its keep only if per-OTA
+reflashing becomes unbearable or as a fallback on devices where flashing is
+impossible. Either way, two LKM-ecosystem artifacts are worth borrowing:
+droid_lkm's no-BTF anchor layout scanner, and the kallsyms/`__kcrctab`
+extraction idea for auditing any locally built module against the factory
+binary.
